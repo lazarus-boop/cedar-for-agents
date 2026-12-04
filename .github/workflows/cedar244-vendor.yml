@@ -1,0 +1,138 @@
+name: Prepare Cedar 244 devbox bundle
+on:
+  workflow_dispatch:
+    inputs:
+      include_tools:
+        description: Include Linux audit, deny, and Rust 1.90 tools
+        type: boolean
+        default: true
+permissions:
+  contents: read
+
+jobs:
+  bundle:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          repository: cedar-policy/cedar-for-agents
+          ref: 04aba52ee726f487e91784efaf646fb20426393a
+          path: public-base
+          persist-credentials: false
+      - name: Write the bundle preparation script
+        run: |
+          cat > "$RUNNER_TEMP/cedar244-prepare.sh" <<'CEDAR244_SCRIPT'
+          #!/usr/bin/env bash
+          set -euo pipefail
+
+          # Run on the connected host. The destination may be transferred to another path.
+          if [[ $# != 3 || ! -f $2/Cargo.lock ]]; then
+              echo "Usage: bash prepare.sh {vendor|tools} RUST_WORKSPACE BUNDLE_DIR" >&2
+              exit 2
+          fi
+          mode=$1
+          workspace=$(cd -- "$2" && pwd -P)
+          bundle=$(realpath -m -- "$3")
+          export PATH="$HOME/.cargo/bin:$PATH"
+
+          case "$mode" in
+              vendor)
+                  # Cargo can delete directories while vendoring. Always start in a new one.
+                  mkdir -- "$bundle"
+                  cd -- "$bundle"
+                  mkdir .cargo
+                  cargo vendor --manifest-path "$workspace/Cargo.toml" --locked --versioned-dirs vendor > .cargo/config.toml
+                  CARGO_HOME="$bundle/.cargo" cargo metadata --manifest-path "$workspace/Cargo.toml" \
+                      --frozen --format-version 1 >/dev/null
+                  cp -- "$workspace/Cargo.lock" Cargo.lock
+                  ;;
+              tools)
+                  cmp -- "$workspace/Cargo.lock" "$bundle/Cargo.lock"
+                  if [[ $(uname -sm) != 'Linux x86_64' ]]; then
+                      echo 'Prepare Linux x86_64 tools on Amazon Linux 2023 or a compatible Linux host.' >&2
+                      exit 1
+                  fi
+                  rustup toolchain install 1.90.0 --profile minimal --no-self-update
+                  msrv_bin=$(rustup which --toolchain 1.90.0 rustc)
+                  mkdir -p -- "$bundle/msrv"
+                  cp -a -- "$(dirname "$(dirname "$msrv_bin")")/." "$bundle/msrv/"
+                  tool_stage=$(mktemp -d)
+                  cargo +stable install --locked --root "$tool_stage" cargo-audit cargo-deny cargo-hack
+                  mkdir -p -- "$bundle/tools/bin"
+                  cp -- "$tool_stage/bin/"cargo-{audit,deny,hack} "$bundle/tools/bin/"
+                  export PATH="$bundle/tools/bin:$PATH"
+                  # An isolated registry retains the index entries used for yank checks.
+                  # Only this home, populated from the public workspace, travels with the bundle.
+                  export CARGO_HOME="$bundle/security-home"
+                  cd -- "$workspace"
+                  cargo +stable fetch --locked
+                  cargo +stable deny --locked fetch
+                  if [[ -d $bundle/advisory-db/.git ]]; then
+                      git -C "$bundle/advisory-db" pull --ff-only
+                  else
+                      git clone https://github.com/RustSec/advisory-db.git "$bundle/advisory-db"
+                  fi
+                  {
+                      date -u '+Prepared %Y-%m-%dT%H:%M:%SZ'
+                      "$bundle/msrv/bin/rustc" -Vv
+                      cargo +stable audit --version
+                      cargo +stable deny --version
+                      cargo +stable hack --version
+                      git -C "$bundle/advisory-db" log -1 --format='cargo-audit advisory DB %H %cI'
+                      for db in "$CARGO_HOME"/advisory-dbs/*; do
+                          if [[ -d $db ]]; then
+                              git -C "$db" log -1 --format='cargo-deny advisory DB %H %cI'
+                          fi
+                      done
+                  } > "$bundle/tools.txt"
+                  cp -- "$workspace/Cargo.lock" "$bundle/tools/Cargo.lock"
+                  ;;
+              *)
+                  echo 'Choose vendor or tools.' >&2
+                  exit 2
+                  ;;
+          esac
+          CEDAR244_SCRIPT
+      - name: Vendor locked sources
+        run: |
+          echo "fddbef05ea7e503bc7cf7b3e12b5d53024af8a55b21396849a766620e70dff79  public-base/rust/Cargo.lock" | sha256sum -c
+          bash "$RUNNER_TEMP/cedar244-prepare.sh" vendor public-base/rust "$RUNNER_TEMP/bundle"
+          cd "$RUNNER_TEMP"
+          tar -czf cedar244-vendor.tar.gz -C bundle .cargo/config.toml Cargo.lock vendor
+          sha256sum cedar244-vendor.tar.gz > cedar244-vendor.tar.gz.sha256
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: cedar244-vendor
+          path: ${{ runner.temp }}/cedar244-vendor.tar.gz*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+      - name: Build the optional tools on Amazon Linux 2023
+        if: inputs.include_tools
+        run: |
+          mkdir "$RUNNER_TEMP/tool-output"
+          docker run --rm \
+            -v "$(command -v rustup):/usr/local/bin/rustup:ro" \
+            -v "$RUNNER_TEMP/cedar244-prepare.sh:/prepare.sh:ro" \
+            -v "$PWD/public-base:/workspace:ro" \
+            -v "$RUNNER_TEMP/bundle:/bundle" \
+            -v "$RUNNER_TEMP/tool-output:/out" \
+            amazonlinux:2023 bash -euc '
+              dnf -y install gcc gcc-c++ make git perl-core openssl-devel pkgconf-pkg-config cmake tar gzip
+              ln -s /usr/local/bin/rustup /usr/local/bin/cargo
+              ln -s /usr/local/bin/rustup /usr/local/bin/rustc
+              rustup set profile minimal
+              rustup default stable
+              bash /prepare.sh tools /workspace/rust /bundle
+              cd /out
+              tar -czf cedar244-tools.tar.gz -C /bundle tools tools.txt msrv security-home advisory-db
+              sha256sum cedar244-tools.tar.gz > cedar244-tools.tar.gz.sha256
+            '
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        if: inputs.include_tools
+        with:
+          name: cedar244-tools
+          path: ${{ runner.temp }}/tool-output/cedar244-tools.tar.gz*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
