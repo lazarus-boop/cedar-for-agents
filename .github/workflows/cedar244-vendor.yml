@@ -118,7 +118,7 @@ jobs:
             -v "$RUNNER_TEMP/bundle:/bundle" \
             -v "$RUNNER_TEMP/tool-output:/out" \
             amazonlinux:2023 bash -euc '
-              dnf -y install gcc gcc-c++ make git perl-core openssl-devel pkgconf-pkg-config cmake tar gzip
+              dnf -y install diffutils gcc gcc-c++ make git perl-core openssl-devel pkgconf-pkg-config cmake tar gzip
               ln -s /usr/local/bin/rustup /usr/local/bin/cargo
               ln -s /usr/local/bin/rustup /usr/local/bin/rustc
               rustup set profile minimal
